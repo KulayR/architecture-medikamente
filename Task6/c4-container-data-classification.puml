@@ -1,0 +1,226 @@
+@startuml
+!include <C4/C4_Container>
+
+title Медикаменте. C4 Container Diagram движка классификации данных перед загрузкой в аналитическое хранилище
+
+LAYOUT_TOP_DOWN()
+
+Person(data_engineer, "Data Engineer", "Подключает источники, настраивает batch-потоки и контролирует качество загрузки")
+Person(data_steward, "Data Steward / DPO", "Подтверждает спорные классификации и управляет правилами обработки")
+Person(analyst, "BI / ML Analyst", "Работает только с разрешенными витринами и sandbox")
+
+System_Ext(source_systems, "Операционные и legacy-источники", "Patient, medical, finance, inventory сервисы, 1С, Excel, PDF, JPG, лабораторные выгрузки")
+System_Ext(idp, "Corporate IdP", "SSO, MFA, сервисные идентичности")
+System_Ext(kms, "KMS / Tokenization Service", "Шифрование, ротация ключей и токенизация чувствительных идентификаторов")
+System_Ext(siem, "Audit / SIEM", "Неизменяемый аудит, корреляция событий и алерты")
+
+Enterprise_Boundary(medikamente, "Платформа Медикаменте") {
+
+  System_Boundary(analytics_platform, "Protected Analytics Platform") {
+    Container(intake_gateway, "Batch Intake Gateway", "ETL / Orchestrator", "Принимает пакет, проверяет источник, запускает profiling и классификацию")
+    ContainerDb(landing_zone, "Encrypted Landing Zone", "Object storage", "Временная приемная зона; исходный batch недоступен аналитикам")
+    Container(schema_registry, "Schema Registry & Fingerprints", "Metadata store", "Версии схем, профили полей, fingerprint и история drift")
+    Container(profiler, "Profiler & Drift Detector", "Spark/Flink job or K8s workers", "Профилирует данные, обнаруживает schema drift и аномалии")
+    Container(doc_extractor, "Document OCR / NLP Extractor", "OCR + NER", "Извлекает текст и сущности из PDF и JPG")
+    Container(classification_engine, "Data Classification Engine", "Rule engine + ML/NLP classifiers", "Назначает теги domain, pii, health, finance, legal, retention и confidence score")
+    Container(review_workbench, "Human Review Workbench", "Steward UI", "Ручная разметка для low-confidence и новых типов данных")
+    Container(catalog, "Data Catalog & Tag Registry", "Metadata catalog", "Хранит теги, lineage, владельцев и policy bindings")
+    Container(policy_gate, "Policy Gate", "Policy as Code / ABAC", "Решает, можно ли публиковать набор и в какой слой")
+    ContainerDb(quarantine_zone, "Quarantine Zone", "Isolated object storage", "Наборы с неизвестной схемой, конфликтом политик или низкой уверенностью")
+    ContainerDb(restricted_raw, "Restricted Raw Vault", "MinIO/S3 + Iceberg", "Полный исходный набор с тегами и шифрованием; доступ только у сервисов")
+    Container(curation_pipeline, "Curation Pipeline", "Spark/Flink job", "Нормализация, токенизация идентификаторов, псевдонимизация и минимизация полей; строит sensitive curated из restricted raw")
+    ContainerDb(sensitive_curated, "Sensitive Curated Zone", "Lakehouse tables (Iceberg)", "Нормализованные, минимизированные и псевдонимизированные наборы")
+    Container(marts_builder, "Marts Builder", "Airflow + SQL jobs", "Строит анонимизированные агрегаты и semantic layer для BI на основе sensitive curated")
+    ContainerDb(trusted_marts, "Trusted Data Marts", "ClickHouse / secure semantic layer", "Анонимизированные агрегаты и утвержденные витрины для BI и части ML")
+    Container(reclassification_worker, "Reclassification Worker", "Kubernetes Job", "Переклассифицирует исторические данные при обновлении таксономии, словарей или моделей")
+    Container(analytics_sandbox, "BI / ML Sandbox", "Superset/Metabase + JupyterHub", "Работа аналитиков только с trusted marts и approved curated datasets")
+    Container(ground_truth_store, "Ground Truth & Training Set", "Versioned dataset store", "Эталонные примеры от Data Steward для измерения recall/precision и дообучения классификатора")
+  }
+}
+
+Rel(data_engineer, intake_gateway, "Настраивает загрузки и наблюдает за batch-потоками")
+Rel(data_steward, review_workbench, "Подтверждает теги и обрабатывает исключения", "HTTPS + MFA")
+Rel(analyst, analytics_sandbox, "Выполняет анализ и строит отчеты", "HTTPS + MFA")
+
+Rel(source_systems, intake_gateway, "Передают batch-выгрузки и snapshots", "API/SFTP/Object events")
+Rel(intake_gateway, idp, "Получает сервисную идентичность")
+Rel(review_workbench, idp, "SSO и MFA")
+Rel(analytics_sandbox, idp, "SSO и MFA")
+
+Rel(intake_gateway, landing_zone, "Сохраняет исходный пакет")
+Rel(intake_gateway, schema_registry, "Проверяет ожидаемую схему и версию источника")
+Rel(intake_gateway, profiler, "Запускает profiling job")
+
+Rel(landing_zone, profiler, "Читает sample и метаданные")
+Rel(landing_zone, doc_extractor, "Передает PDF/JPG на извлечение текста")
+Rel(profiler, schema_registry, "Обновляет fingerprint, drift и profile statistics")
+Rel(profiler, classification_engine, "Передает признаки полей и аномалии")
+Rel(doc_extractor, classification_engine, "Передает текст и выделенные сущности")
+
+Rel(classification_engine, catalog, "Регистрирует теги, confidence и lineage")
+Rel(classification_engine, review_workbench, "Отправляет low-confidence кейсы")
+Rel(review_workbench, catalog, "Подтверждает или корректирует разметку")
+Rel(catalog, classification_engine, "Возвращает historical mappings и таксономию")
+
+Rel(classification_engine, policy_gate, "Передает теги и уровень идентифицируемости")
+Rel(catalog, policy_gate, "Передает lineage, владельца и policy bindings")
+
+Rel(policy_gate, quarantine_zone, "Маршрутизирует неизвестные или конфликтные наборы")
+Rel(policy_gate, restricted_raw, "Публикует классифицированный исходный набор")
+
+Rel(restricted_raw, curation_pipeline, "Исходные batch-наборы с тегами")
+Rel(curation_pipeline, sensitive_curated, "Нормализованные и псевдонимизированные таблицы")
+Rel(curation_pipeline, catalog, "Обновляет lineage и технические поля")
+Rel(sensitive_curated, marts_builder, "Источник для витрин")
+Rel(marts_builder, trusted_marts, "Публикует агрегаты и semantic layer")
+Rel(marts_builder, catalog, "Обновляет lineage и правила публикации витрин")
+Rel(catalog, sensitive_curated, "Передает теги, lineage и access context")
+Rel(catalog, trusted_marts, "Передает теги и правила публикации")
+
+Rel(analytics_sandbox, trusted_marts, "Читает approved marts")
+Rel(analytics_sandbox, sensitive_curated, "Читает только специально одобренные datasets", "ABAC/RLS")
+
+Rel(reclassification_worker, restricted_raw, "Перечитывает исторические наборы при смене таксономии")
+Rel(reclassification_worker, classification_engine, "Использует обновленную версию правил и моделей")
+Rel(reclassification_worker, catalog, "Обновляет теги и версии классификации")
+
+Rel(review_workbench, ground_truth_store, "Пополняет эталонный набор после подтверждения или override")
+Rel(ground_truth_store, classification_engine, "Используется для обучения и оценки качества")
+
+Rel(kms, landing_zone, "Управляет шифрованием и ключами")
+Rel(kms, restricted_raw, "Шифрование и токенизация идентификаторов")
+Rel(kms, sensitive_curated, "Шифрование и токенизация")
+Rel(kms, trusted_marts, "Шифрование на хранении")
+
+Rel(intake_gateway, siem, "Журналирует загрузки и ошибки")
+Rel(classification_engine, siem, "Журналирует решения классификации")
+Rel(review_workbench, siem, "Журналирует ручные override")
+Rel(policy_gate, siem, "Журналирует routing и блокировки")
+Rel(analytics_sandbox, siem, "Журналирует доступ, экспорт и выгрузки")
+
+note right of classification_engine
+Гибридная классификация:
+- metadata patterns
+- content sampling
+- regex and dictionaries
+- OCR for scans
+- NER and ML
+- confidence + explainability
+end note
+
+note right of policy_gate
+Routing policy:
+- unknown or low confidence -> quarantine
+- identified pii or health -> restricted raw
+- approved pseudonymized -> sensitive curated
+- anonymized aggregates -> trusted marts
+end note
+
+note right of trusted_marts
+Правило публикации:
+- нетегированные наборы запрещены
+- прямой BI-доступ к restricted raw запрещен
+- sandbox работает только с approved layers
+end note
+
+note as N_taxonomy
+**Таксономия тегов (взята из Task 1, не переопределяется)**
+- domain: patient, medical, finance, inventory, legal
+- sensitivity: pii:basic, pii:contact, health:special, finance:payment
+- legal basis: legal:consent, legal:contract, legal:obligation
+- identifiability: identified, pseudonymized, anonymized
+- transfer: transfer:no-external, transfer:anonymized-only
+- lifecycle: retention:medical, retention:legal, retention:delete-on-request
+- control: audit:mandatory, lineage:required
+Гибридный pipeline: metadata patterns -> content sampling ->
+regex and dictionaries -> OCR (Tesseract) -> NER/ML (spaCy/sklearn/ONNX) ->
+confidence + explainability -> human-in-the-loop для low-confidence.
+Внешние LLM запрещены: классификация только во внутреннем контуре.
+end note
+
+note as N_layers
+**Слои хранилища и доступ (deny-by-default)**
+| Слой | Доступ | Меры |
+| Encrypted Landing | только ingestion-сервисы | шифрование, короткий retention, no BI |
+| Quarantine | Data Steward по заявке | изоляция, ручное подтверждение, immutable audit |
+| Restricted Raw Vault | сервисные ETL-аккаунты | сильное шифрование, lineage, нет прямых BI-запросов |
+| Sensitive Curated | одобренные сервисы + ABAC | токенизация, маскирование, row/column-level security, purpose-based |
+| Trusted Data Marts | BI, руководители | semantic layer, ограничение экспорта, аудит скачивания |
+| BI/ML Sandbox | аналитики | изолированные compute, read-only, monitoring запросов |
+Дополнительно: Schema Registry, Data Catalog, Policy Gate (OPA),
+Tokenization (Vault/KMS), ABAC/RBAC, immutable audit + SIEM,
+retention/deletion policies, release gate pipeline.
+end note
+
+note as N_metrics
+**Метрики эффективности классификации**
+Цели production:
+- recall >= 0.98 для health, pii, legal (ключевая security-метрика)
+- precision >= 0.90 для критичных классов
+- coverage = 100% для curated и marts (нет нетегированных датасетов)
+- lineage и audit присутствуют полностью
+Набор метрик:
+- Recall/FNR критичных классов -> снижение риска утечки
+- Precision/F1 -> меньше ложных блокировок и ручного review
+- Auto-classification rate при confidence > порог -> зрелость автоматизации
+- Human override rate по источнику -> слабые правила или drift
+- Quarantine rate и drift-инциденты -> проблемные источники
+- p95 latency batch -> когда масштабировать OCR/NLP пулы
+- Стоимость на 1 ГБ / 1000 документов -> TCO heavy-компонентов
+**Ground truth процесс**
+1. Ground Truth Store - версионируемые эталонные примеры
+2. Review Workbench автоматически пополняет GT при override/подтверждении
+3. Еженедельная стратифицированная выборка по источникам/доменам/форматам
+4. Метрики считаются на GT, регресс по критичным классам блокирует раскатку через release gate
+5. Reclassification Worker переобрабатывает restricted raw при смене таксономии
+end note
+
+note as N_scale
+**Scalability и расширение**
+1. Все классифицирующие контейнеры stateless, горизонтально в Kubernetes
+   по длине очереди и объему batch
+2. Раздельные пулы: легкий для profiling/rules, тяжелый для OCR/NLP
+3. Landing/Restricted Raw/Curated в объектном хранилище с Iceberg,
+   партиции по source + load_date + domain
+4. Trusted Marts в отдельно масштабируемом ClickHouse (нет конкуренции
+   BI и ingestion за ресурсы)
+5. Кэш fingerprints схем и повторной классификации
+6. Catalog и Policy Engine как отдельный control plane
+**Расширение**
+- Новые источники - конфигурацией (source profile, rule pack, routing)
+- Новые типы документов - плагины OCR/NER
+- Новые аналитики - через новые marts или approved curated,
+  без доступа к raw
+- Active learning: human review пополняет GT и улучшает следующие версии
+- Версионирование таксономии и policy packs с reclassification loop
+end note
+
+note as N_stack
+**Привязка к стеку компании**
+| Компонент | Реализация | Источник |
+| Intake/Curation/Reclass | Java-сервисы + Apache Airflow | Java в стеке; Airflow стандарт |
+| Landing/Quarantine/Raw | MinIO/Ceph + Apache Iceberg | open-source K8s |
+| Profiler & Drift | Apache Spark в K8s | ложится на K8s |
+| OCR/NLP Extractor | Tesseract + spaCy/DeepPavlov | внутренний контур, без внешних LLM |
+| Classification Engine | Java/Python + rule engine + sklearn/ONNX | Java/Python уже используются |
+| Data Catalog | OpenMetadata или DataHub | под K8s |
+| Policy Gate | Open Policy Agent (OPA) | стандарт policy as code |
+| Sensitive Curated | Iceberg поверх MinIO | общее хранилище |
+| Trusted Marts | **ClickHouse** + row policies + at-rest encryption | уже в стеке |
+| BI/ML Sandbox | Superset/Metabase + JupyterHub | Jupyter уже используется |
+| Audit/SIEM | Elastic Stack / Wazuh поверх Elastic | Elastic в стеке |
+| Метрики/SLO | VictoriaMetrics + Grafana | в стеке |
+Подход минимизирует TCO и нагрузку на команду из 3 человек
+(см. Task 4, Task 5).
+end note
+
+note as N_crosslinks
+**Связь с другими заданиями**
+- Task 1: таксономия тегов взята без изменений; движок назначает, но не переопределяет
+- Task 2: Privacy by Design control plane (Consent Registry, PDP, Data Catalog) - Policy Gate и Catalog здесь конкретизируют эти блоки
+- Task 3: стратегия шифрования at rest/in transit применяется ко всем слоям Landing/Quarantine/Raw/Curated/Marts
+- Task 4: Data Steward, Data Engineer, Security Engineer, DPO - предусловие; без них Human Review и ground truth не работают
+- Task 5: scope MVP согласован - движок запускается для patient/contact, appointment, исторических выгрузок из 1С, не требует готового medical-record домена
+end note
+
+@enduml
